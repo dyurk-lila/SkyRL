@@ -501,6 +501,16 @@ class WorkerDispatch:
         self._save_memory_snapshot(model, "optim_step")
         return grad_norms[0]
 
+    def mtp_grad_norm(self, model: str) -> Optional[float]:
+        """The MTP heads' own pre-clip grad norm from the last ``optim_step``, for the ``mtp_grad_norm`` metric.
+
+        The separate grad clip (``mtp/grad_clip.py``) stores it on each worker's optimizer, and every rank holds
+        the same value (a collective reduction), so rank 0's is returned; ``optim_step`` itself returns the
+        policy's norm. None after a step skipped on inf/nan grads.
+        """
+        refs = self._actor_groups[model].async_run_ray_method("pass_through", "mtp_grad_norm")
+        return deadline.ray_get(refs, "mtp_grad_norm")[0]
+
     def set_optimizer_hparams(self, model: str, adam_params, model_id: Optional[str] = None) -> None:
         """Apply the request's AdamParams to the model's optimizer on all workers.
 
@@ -666,17 +676,22 @@ class WorkerDispatch:
             "save_memory_snapshot",
         )
 
-    def save_checkpoint(self, model: str, ckpt_dir: str, tokenizer=None, model_id: Optional[str] = None) -> None:
-        """Save checkpoint for model."""
+    def save_checkpoint(self, model: str, ckpt_dir: str, tokenizer=None, model_id: Optional[str] = None) -> bool:
+        """Save checkpoint for model.
+
+        Returns ``True`` if the checkpoint is complete when this returns. Returns ``False`` if part
+        of the write continues in the background.
+        """
         self._ensure_on_gpu(model, need_optimizer=True, need_model=True)
         self.ensure_active_adapter(model, model_id)
 
-        deadline.ray_get(
+        complete = deadline.ray_get(
             self._actor_groups[model].async_run_ray_method(
                 "pass_through", "save_checkpoint", ckpt_dir=ckpt_dir, tokenizer=tokenizer
             ),
             "save_checkpoint",
         )
+        return all(complete)
 
     def finalize_pending_saves(self, model: str) -> None:
         """Block until any in-flight async checkpoint write for ``model`` completes."""

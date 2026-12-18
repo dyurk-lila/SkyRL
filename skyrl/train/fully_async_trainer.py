@@ -879,11 +879,9 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                     await asyncio.to_thread(self.save_models)
                     logger.info("Saved final model.")
 
-        # Drain any in-flight async checkpoint write before teardown. Unconditional:
-        # a save may have happened outside the periodic path. No-op when nothing is pending.
-        self.dispatch.finalize_pending_saves("policy")
-        if self.has_critic:
-            self.dispatch.finalize_pending_saves("critic")
+        # Drain any in-flight async checkpoint write before teardown, then mark it as the
+        # latest checkpoint. Unconditional: a save may have happened outside the periodic path.
+        self._commit_pending_checkpoint()
 
         await self.finalize_metrics("success")
         # The loop leaves global_step one past the last trained step; report the last trained step, as the
@@ -957,7 +955,7 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
         kept_indices = zero_variance_filter(
             seq_rewards,
             [group.uid] * len(seq_rewards),
-            loss_masks=group.generator_output["loss_masks"],
+            num_loss_tokens=[sum(mask) for mask in group.generator_output["loss_masks"]],
             tol=self.cfg.trainer.algorithm.zero_variance_filter_tol,
         )
         return len(kept_indices) > 0
@@ -1349,7 +1347,7 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
             self.async_train_dataloader.get_consumed_uids_list()
         )  # read first to prevent race condition
         filtered_uids_list = self.async_train_dataloader.get_filtered_uids_list()
-        # The base method will save the model, dataloader path, trainer_state, and latest_ckpt_global_step.txt.
+        # The base method saves the model, dataloader, and trainer_state.
         global_step_folder = super().save_checkpoints()
         # Also save the consumed UIDs (do-not-redraw this epoch), the filtered subset (so dropped
         # prompts are skipped, not regenerated, on resume), and the epoch (not derivable from

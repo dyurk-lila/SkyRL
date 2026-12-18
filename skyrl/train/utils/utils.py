@@ -35,6 +35,7 @@ from skyrl.backends.skyrl_train.kernels.nvfp4_quant import (
     BLOCK_SCALE_FOUR_OVER_SIX,
     flashinfer_nvfp4_env,
 )
+from skyrl.backends.skyrl_train.utils.device import device_module
 from skyrl.backends.skyrl_train.utils.io.io import is_cloud_path
 from skyrl.backends.skyrl_train.weight_sync.fp8 import (
     AUTO_FP8,
@@ -51,6 +52,7 @@ from skyrl.env_vars import (
 from skyrl.train.config.config import (
     SUPPORTED_SPECULATIVE_DECODING_METHODS,
     MegatronConfig,
+    MTPLossType,
     SkyRLTrainConfig,
     get_config_as_dict,
 )
@@ -291,11 +293,29 @@ def validate_megatron_cfg(cfg: SkyRLTrainConfig):
             cfg.generator.inference_engine.enable_return_routed_experts
         ), "rollout router replay (r3) is only supported when enable_return_routed_experts is True"
 
-    # The decoupled MTP draft loss rolls logits and labels without context parallelism (see the CP=1
-    # assert in MegatronModelWrapper), for every model.
-    mtp = getattr(cfg.trainer, "mtp", None)
-    if mtp is not None and mtp.enabled and cfg.trainer.policy.megatron_config.context_parallel_size > 1:
-        raise ValueError("trainer.mtp.enabled=true is not supported with context_parallel_size > 1")
+    # The MTP draft loss's parallelism limits, per loss type. Read trainer.mtp.loss_type: validate_cfg runs this
+    # before _apply_mtp_config copies it to megatron_config.mtp_loss_type.
+    mtp = cfg.trainer.mtp
+    mcfg = policy_cfg.megatron_config
+    if mtp.enabled and mtp.loss_type == MTPLossType.DISTRIBUTION:
+        # It distills the full main logits: its teacher / label rolls are CP-unaware, the MTP block's ids are laid
+        # out per stage, and the fused LM head never builds those logits.
+        if mcfg.context_parallel_size > 1:
+            raise ValueError(
+                "trainer.mtp.loss_type='distribution' does not support context_parallel_size > 1: its teacher / "
+                "label roll is CP-unaware. Use trainer.mtp.loss_type='hard_label'."
+            )
+        if mcfg.pipeline_model_parallel_size > 1:
+            raise ValueError(
+                "trainer.mtp.loss_type='distribution' does not support pipeline_model_parallel_size > 1. "
+                "Use trainer.mtp.loss_type='hard_label'."
+            )
+        if cfg.trainer.fused_lm_head_logprob:
+            raise ValueError(
+                "trainer.mtp.loss_type='distribution' does not support trainer.fused_lm_head_logprob=true: the fused "
+                "path skips the output-layer matmul, so there are no main logits to use as the draft teacher. Use "
+                "trainer.mtp.loss_type='hard_label', or disable fused_lm_head_logprob."
+            )
 
     worker_configs = [(cfg.trainer.policy, "policy"), (cfg.trainer.ref, "ref")]
     for config, worker_type in worker_configs:
@@ -334,15 +354,20 @@ def _apply_mtp_config(cfg: SkyRLTrainConfig):
     The vLLM draft depth (``num_speculative_tokens``) is decoupled from the trained head count
     (depth > 1 reuses the head autoregressively). When disabled, force the heads off.
     """
-    mtp = getattr(cfg.trainer, "mtp", None)
-    if mtp is None:
-        return
-
+    mtp = cfg.trainer.mtp
     mcfg = cfg.trainer.policy.megatron_config
     if not mtp.enabled:
+        if mtp.lr is not None:
+            logger.warning("trainer.mtp.lr is ignored: trainer.mtp.enabled=false, so no MTP heads are trained.")
         # Explicit 0 force-disables MTP even on MTP-capable models.
         mcfg.mtp_num_layers = 0
         return
+    if mtp.lr is None:
+        logger.warning(
+            "trainer.mtp.lr is not set, so the MTP heads train at the policy's learning rate "
+            f"({cfg.trainer.policy.optimizer_config.lr}). A pretrained head barely moves at an RL learning rate; "
+            "set trainer.mtp.lr to give the heads their own."
+        )
 
     assert mtp.num_speculative_tokens >= 1, "trainer.mtp.num_speculative_tokens must be >= 1 when enabled"
     if mcfg.mtp_num_layers == 0:
@@ -353,6 +378,13 @@ def _apply_mtp_config(cfg: SkyRLTrainConfig):
     # Leave mcfg.mtp_num_layers untouched (None => megatron-bridge infers the head count from the
     # model's HF config; MegatronWorker fails loud if it resolves to zero while MTP is enabled).
     mcfg.mtp_loss_weight = mtp.loss_weight
+    mcfg.mtp_loss_type = mtp.loss_type
+    # The hard-label loss has no teacher distribution for mtp_loss_topk to truncate.
+    if mtp.loss_type == MTPLossType.HARD_LABEL and mcfg.mtp_loss_topk is not None:
+        raise ValueError(
+            f"trainer.policy.megatron_config.mtp_loss_topk={mcfg.mtp_loss_topk} has no effect with "
+            "trainer.mtp.loss_type='hard_label'. Remove mtp_loss_topk or set trainer.mtp.loss_type='distribution'."
+        )
 
     # SKYRL_DISABLE_SPEC=1: train the MTP heads, but keep the vLLM rollout plain autoregressive.
     if os.environ.get("SKYRL_DISABLE_SPEC") == "1":
@@ -378,13 +410,6 @@ def _validate_draft_weight_sync_cfg(cfg: SkyRLTrainConfig):
         raise ValueError(
             f"speculative_config={spec} syncs the drafter from the policy's MTP head, which requires "
             f"trainer.strategy='megatron' (got {cfg.trainer.strategy!r}): the FSDP model carries no MTP head"
-        )
-    from skyrl.backends.skyrl_train.weight_sync import get_transfer_strategy
-
-    if get_transfer_strategy(ie_cfg.weight_sync_backend, cfg.trainer.placement.colocate_all) == "sharded_rdt":
-        raise ValueError(
-            f"speculative_config={spec} is not supported with weight_sync_backend={ie_cfg.weight_sync_backend!r}: "
-            "its pull plan targets one model. Use 'nccl' or 'delta'."
         )
     if ie_cfg.fp8_weight_sync_mode is not None:
         raise ValueError(
@@ -1205,6 +1230,12 @@ def prepare_runtime_environment(cfg: SkyRLTrainConfig) -> dict[str, str]:
     if os.environ.get("CUDA_HOME"):
         env_vars["CUDA_HOME"] = os.environ["CUDA_HOME"]
 
+    # libfabric before 2.6.0amzn1.0 completes a same-host GPU read early, and a sharded_rdt engine then loads wrong
+    # weights (issue 2850). FI_EFA_ENABLE_SHM_TRANSFER=0 is the workaround. libfabric reads it in each process that
+    # creates a NIXL agent (the trainer ranks and the vLLM workers), so forward the driver's value to them.
+    if os.environ.get("FI_EFA_ENABLE_SHM_TRANSFER"):
+        env_vars["FI_EFA_ENABLE_SHM_TRANSFER"] = os.environ["FI_EFA_ENABLE_SHM_TRANSFER"]
+
     # NOTE (erictang000): This should no longer be required since this has been removed in vllm
     # and fixed in NCCL (https://github.com/vllm-project/vllm/pull/24141, https://github.com/NVIDIA/nccl/issues/1234), but empirically seeing OOMs for
     # that previously ran successfully, so keeping this to maintain backwards compatibility.
@@ -1720,7 +1751,7 @@ def print_mem(tag: str, mem: dict):
 
 
 def run_p2p_access_check():
-    device_count = torch.cuda.device_count()
+    device_count = device_module().device_count()
     if device_count < 2:
         return False
 
@@ -1729,7 +1760,7 @@ def run_p2p_access_check():
         for j in range(device_count):
             if i != j:
                 # This checks if device i can access device j's memory
-                can_access = torch.cuda.can_device_access_peer(i, j)
+                can_access = device_module().can_device_access_peer(i, j)
                 if not can_access:
                     return False
 
@@ -1742,7 +1773,7 @@ def peer_access_supported(max_num_gpus_per_node: int):
     if max_num_gpus_per_node <= 1:
         return False
 
-    if not torch.cuda.is_available():
+    if not device_module().is_available():
         # we are on cpu head node, so we need to check P2P access on a node with 2 GPUs
         ray.init()
         pg = placement_group([{"CPU": 1, "GPU": 2}], strategy="PACK")
