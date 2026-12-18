@@ -20,7 +20,7 @@ from skyrl.env_vars import SKYRL_RAY_PG_TIMEOUT_IN_S
 from skyrl.train.config import SkyRLTrainConfig, get_config_as_yaml_str
 from skyrl.train.dataset import PromptDataset
 from skyrl.train.generators.base import GeneratorInterface
-from skyrl.train.trainer import RayPPOTrainer
+from skyrl.train.trainer import RayPPOTrainer, start_model_groups
 from skyrl.train.utils import validate_cfg
 from skyrl.train.utils.tracking import Tracking
 from skyrl.train.utils.trajectory_logging import TrajectoryLogger
@@ -299,7 +299,7 @@ class BasePPOExp:
                     len(self.train_dataset), self.cfg.trainer.policy_mini_batch_size, self.cfg.trainer
                 )
                 logger.info("Preparing training models while inference servers start")
-                groups = RayPPOTrainer._start_model_groups(
+                groups = start_model_groups(
                     self.cfg,
                     self.colocate_pg,
                     self.tokenizer.pad_token_id,
